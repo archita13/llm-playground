@@ -1,0 +1,14 @@
+[project]
+name = "llm-playground"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=0.86.0",
+    "fastapi>=0.135.2",
+    "pydantic>=2.12.5",
+    "python-dotenv>=1.2.2",
+    "tenacity>=9.1.4",
+    "uvicorn[standard]>=0.42.0",
+]
