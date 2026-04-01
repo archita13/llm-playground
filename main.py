@@ -1,4 +1,5 @@
 import json
+import asyncio
 import anthropic
 from anthropic.types import MessageParam, TextBlock
 from dotenv import load_dotenv
@@ -10,7 +11,7 @@ load_dotenv()
 
 # Part 3 - the main agentic loop
 
-client = anthropic.Anthropic()
+client = anthropic.AsyncAnthropic()
 
 class AgentResult:
     def __init__(self, final_response: str, steps: int, tool_calls: list[str]):
@@ -18,7 +19,7 @@ class AgentResult:
         self.steps = steps
         self.tool_calls = tool_calls
 
-def run_agent(user_message: str, max_iterations: int = 3) -> AgentResult:
+async def run_agent(user_message: str, max_iterations: int = 3) -> AgentResult:
     """
     Run the operations agent until it reaches a conclusion or hits the iteration limit.
     return the final response and the log of what happened.
@@ -34,7 +35,7 @@ def run_agent(user_message: str, max_iterations: int = 3) -> AgentResult:
         iteration += 1
 
         # Call the model
-        response = client.messages.create(
+        response = await client.messages.create(
             model="claude-haiku-4-5",
             max_tokens=600,
             system=SYSTEM_PROMPT,
@@ -91,8 +92,8 @@ def run_agent(user_message: str, max_iterations: int = 3) -> AgentResult:
 
 def main():
     # Run the operations agent with a sample incident
-    result = run_agent("Investigate the payments_api & orders_api services because we are getting large number of customer complaints about" \
-    " failed transactions in the last 15 minutes")
+    result = asyncio.run(run_agent("Investigate the payments_api & orders_api services because we are getting large number of customer complaints about" \
+    " failed transactions in the last 15 minutes. Please create separate reports for all the services."))
 
     print("\n" + "&"*60)
     print("INCIDENT REPORT")
