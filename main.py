@@ -1,69 +1,136 @@
+import json
+import anthropic
+from anthropic.types import MessageParam, TextBlock
 from dotenv import load_dotenv
+
+from agent import SYSTEM_PROMPT, execute_tool
+from tool_schemas import TOOL_SCHEMAS
+
 load_dotenv()
 
-import asyncio
-import re
-import anthropic
-from pydantic import BaseModel
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+# Part 3 - the main agentic loop
 
+client = anthropic.Anthropic()
 
-class ServerAnalysis(BaseModel):
-    root_cause: str
-    severity: str
-    suggested_fix: str
-    estimated_fix_minutes: int
+class AgentResult:
+    def __init__(self, final_response: str, steps: int, tool_calls: list[str]):
+        self.final_response = final_response
+        self.steps = steps
+        self.tool_calls = tool_calls
 
+def run_agent(user_message: str, max_iterations: int = 3) -> AgentResult:
+    """
+    Run the operations agent until it reaches a conclusion or hits the iteration limit.
+    return the final response and the log of what happened.
+    """
+    messages: list[MessageParam] = [{"role": "user", "content": user_message}]
+    iteration = 0
+    tool_calls_made = []
 
-SYSTEM_PROMPT = """
-You are a senior SRE. Analyze the incident and respond with
-raw JSON only. No markdown. No code fences. No explanation.
-Example output:
-{"root_cause": "...", "severity": "low|medium|high|critical", "suggested_fix": "...", "estimated_fix_minutes": 15}
-"""
+    print(f"\nArchita's operation agent is starting: '{user_message}'")
+    print("&" * 60)
 
+    while iteration < max_iterations:
+        iteration += 1
 
-def extract_json(text: str) -> str:
-    """Strip markdown fences and extract raw JSON."""
-    text = text.strip()
-    # Remove ```json ... ``` or ``` ... ```
-    text = re.sub(r"^```(?:json)?\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
-    return text.strip()
+        # Call the model
+        response = client.messages.create(
+            model="claude-haiku-4-5",
+            max_tokens=600,
+            system=SYSTEM_PROMPT,
+            tools=TOOL_SCHEMAS,
+            messages=messages,
+        )
 
+        # Add the model's response to history
+        messages.append({"role": "assistant", "content": response.content})
 
-@retry(
-    retry=retry_if_exception_type(
-        (anthropic.RateLimitError, anthropic.APIConnectionError)
-    ),
-    wait=wait_exponential(multiplier=1, min=2, max=30),
-    stop=stop_after_attempt(3),
-)
-async def analyze_incident(description: str) -> ServerAnalysis:
-    client = anthropic.AsyncAnthropic()
-    msg = await client.messages.create(
-        model="claude-haiku-4-5",
-        max_tokens=500,
-        system=SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": description}],
-    )
-    raw = extract_json(msg.content[0].text)
-    print(f"Raw response: {raw}")   # temporary — lets you see exactly what came back
-    return ServerAnalysis.model_validate_json(raw)
+        # --- TERMINAL CONDITION ---
+        if response.stop_reason == "end_turn":
+            # Model is done — extract the text response
+            final_text = next(
+                (b.text for b in response.content if isinstance(b, TextBlock)),
+                "No text response generated."
+            )
+            print(f"\n{'&'*60}")
+            print("Agent complete.")
+            return AgentResult(final_text, iteration, tool_calls_made)
+        
+        # --- TOOL USE CONDITION ---
+        if response.stop_reason == "tool_use":
+            tool_blocks = [b for b in response.content if b.type == "tool_use"]
+            tool_results = []
 
+            for block in tool_blocks:
+                print(f"\n[Step {iteration}] Calling: {block.name}")
+                print(f"  Input: {json.dumps(block.input, indent=4)}")
 
-async def main():
-    incident = (
-        "Production DB at 100% CPU. Queries timing out after 30s. "
-        "Started 14 mins ago after deploy of v2.3.1. "
-        "Seeing N+1 query pattern in slow query log."
-    )
-    print("Analyzing incident...")
-    result = await analyze_incident(incident)
-    print(f"Root cause:  {result.root_cause}")
-    print(f"Severity:    {result.severity}")
-    print(f"Fix:         {result.suggested_fix}")
-    print(f"ETA:         {result.estimated_fix_minutes} min")
+                result_str = execute_tool(block.name, block.input)
+                result_data = json.loads(result_str)
 
+                print(f"  Result: {json.dumps(result_data, indent=4)[:300]}...")
 
-asyncio.run(main())
+                tool_calls_made.append(block.name)
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": result_str,
+                })
+                
+            # Return all tool results to the model in one message
+            messages.append({"role": "user", "content": tool_results})
+            continue
+
+        # Unexpected stop reason
+        print(f"Unexpected stop_reason: {response.stop_reason}")
+        break
+
+    return AgentResult("Max iterations reached.", iteration, tool_calls_made)
+
+# Part 4: run it
+
+def main():
+    # Run the operations agent with a sample incident
+    result = run_agent("Investigate the payments_api & orders_api services because we are getting large number of customer complaints about" \
+    " failed transactions in the last 15 minutes")
+
+    print("\n" + "&"*60)
+    print("INCIDENT REPORT")
+    print("&"*60)
+    print(result.final_response)
+    print("\n" + "-"*60)
+    print(f"Steps taken: {result.steps}")
+    print(f"Tools called: {result.tool_calls}")
+
+if __name__ == "__main__":
+    main()
+
+# Expected output (abbreviated):
+# Agent starting: 'Investigate the payments-api...'
+# ============================================================
+# [Step 1] Calling: get_metrics
+#   Input: {"service": "payments-api", "window_minutes": 5}
+#   Result: {"error_rate_pct": 8.7, "p99_latency_ms": 1840...
+#
+# [Step 2] Calling: get_recent_deploys
+#   Input: {"service": "payments-api"}
+#   Result: {"deploys": [{"version": "v2.3.1", "deployed_at"...
+#
+# [Step 3] Calling: query_logs       ← parallel with step 2
+#   Input: {"service": "payments-api", "severity": "ERROR"}
+#   Result: {"logs": [{"msg": "N+1 query detected: 847 SELECT...
+#
+# [Step 4] Calling: check_dependencies
+#   Input: {"service": "payments-api"}
+#   Result: {"dependencies": [{"name": "postgres-primary", "status": "degraded"...
+#
+# [Step 5] Calling: trigger_rollback  ← only if conditions met
+# [Step 6] Calling: page_oncall
+# [Step 7] Calling: create_incident
+#
+# ============================================================
+# INCIDENT REPORT
+# Root cause: N+1 query pattern introduced in v2.3.1 is overwhelming
+# postgres-primary (94% CPU), causing cascading timeouts across
+# payments-api and orders-api.
+# ...
